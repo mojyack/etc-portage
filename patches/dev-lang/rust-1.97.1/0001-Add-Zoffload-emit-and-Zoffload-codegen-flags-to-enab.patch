@@ -1,6 +1,6 @@
-From c53a3b4e8ff10327b409ab96ad0831959f46bc4d Mon Sep 17 00:00:00 2001
+From 310bcfa4ea20ad1ca7c3ae2ad3f8f28b54a63346 Mon Sep 17 00:00:00 2001
 From: mojyack <mojyack@gmail.com>
-Date: Tue, 18 Aug 2026 01:03:23 +0900
+Date: Wed, 7 Oct 2026 12:22:24 +0900
 Subject: [PATCH] Add -Zoffload-emit and -Zoffload-codegen flags to enable
  distributed compilation
 
@@ -14,15 +14,15 @@ pipeline into three distinct phases for distributed compilation:
   files.
 ---
  compiler/rustc_codegen_llvm/src/back/mod.rs   |   1 +
- .../src/back/offload_codegen.rs               | 293 ++++++++++++++++++
+ .../src/back/offload_codegen.rs               | 281 ++++++++++++++++++
  compiler/rustc_codegen_llvm/src/lib.rs        |   6 +-
- compiler/rustc_codegen_ssa/src/back/write.rs  | 105 +++++--
+ compiler/rustc_codegen_ssa/src/back/write.rs  |  98 ++++--
  compiler/rustc_codegen_ssa/src/lib.rs         |   5 +-
  .../rustc_codegen_ssa/src/traits/backend.rs   |   9 +
  compiler/rustc_driver_impl/src/lib.rs         |   7 +
  compiler/rustc_interface/src/queries.rs       |  21 ++
  compiler/rustc_session/src/options.rs         |  12 +
- 9 files changed, 437 insertions(+), 22 deletions(-)
+ 9 files changed, 417 insertions(+), 23 deletions(-)
  create mode 100644 compiler/rustc_codegen_llvm/src/back/offload_codegen.rs
 
 diff --git a/compiler/rustc_codegen_llvm/src/back/mod.rs b/compiler/rustc_codegen_llvm/src/back/mod.rs
@@ -38,10 +38,10 @@ index 6cb89f80ab8..80a2665c119 100644
  pub(crate) mod write;
 diff --git a/compiler/rustc_codegen_llvm/src/back/offload_codegen.rs b/compiler/rustc_codegen_llvm/src/back/offload_codegen.rs
 new file mode 100644
-index 00000000000..d70da05b47c
+index 00000000000..49641ec42c8
 --- /dev/null
 +++ b/compiler/rustc_codegen_llvm/src/back/offload_codegen.rs
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,281 @@
 +//! Backend offload, resume side: `-Zoffload-codegen=<dir>`.
 +//!
 +//! Picks up what an earlier `-Zoffload-emit=<dir>` run left behind — one unoptimized
@@ -58,7 +58,6 @@ index 00000000000..d70da05b47c
 +use std::sync::Arc;
 +
 +use rustc_abi::Size;
-+use rustc_codegen_ssa::back::link;
 +use rustc_codegen_ssa::back::lto::SerializedModule;
 +use rustc_codegen_ssa::back::write::{
 +    CodegenContext, ComputedLtoType, ModuleConfig, SharedEmitter, TargetMachineFactoryFn,
@@ -101,7 +100,6 @@ index 00000000000..d70da05b47c
 +            && (sess.lto() == Lto::Thin || crate_types.contains(&CrateType::Rlib)),
 +        crate_types,
 +        output_filenames: outputs,
-+        invocation_temp: sess.invocation_temp.clone(),
 +        module_config,
 +        // `-Zoffload-codegen` only targets the common (non-size) optimization levels for
 +        // now; `backend_optimization_level` reduces to `sess.opts.optimize` there (the size
@@ -164,60 +162,51 @@ index 00000000000..d70da05b47c
 +/// `do_thin_lto`, which does the thin-link against the upstream rlibs' bitcode and the
 +/// per-module import + optimize + codegen. All of that — the heavy part of ThinLTO — runs
 +/// here; only the final link stays on the host.
++///
++/// Mirrors the tail of `start_executing_work`: under `-Clto=thin-local` only the local CGUs
++/// participate (no upstream rlib bitcode) and the allocator module is codegened on its own,
++/// whereas full ThinLTO folds the allocator into the LTO set.
 +fn thin_lto_codegen(
 +    sess: &Session,
 +    cgcx: &CodegenContext,
 +    tm_factory: &TargetMachineFactoryFn<LlvmCodegenBackend>,
-+    dir: &Path,
 +    cgus: &[CompiledModule],
 +    crate_info: &CrateInfo,
 +    allocator_config: &ModuleConfig,
++    compiled_modules: &mut CompiledModules,
 +    shared_emitter: SharedEmitter,
-+) -> Vec<CompiledModule> {
-+    // The exported-symbol set is derived from the frontend, so the emit step serialized it.
-+    let sym_path = dir.join("lto-symbols");
-+    let exported: Vec<String> = std::fs::read_to_string(&sym_path)
-+        .unwrap_or_else(|err| {
-+            sess.dcx().fatal(format!("failed to read `{}`: {err}", sym_path.display()))
-+        })
-+        .lines()
-+        .filter(|l| !l.is_empty())
-+        .map(str::to_string)
-+        .collect();
++) {
++    let thin_local = cgcx.lto == Lto::ThinLocal;
++    let mut needs_thin = Vec::new();
 +
-+    // The upstream rlibs whose bitcode participates in LTO — recomputed from the crate info
-+    // (no `TyCtxt` needed), exactly as `start_executing_work` does.
-+    let mut rlib_files = Vec::new();
-+    let _ = link::each_linked_rlib(crate_info, None, &mut |cnum, path| {
-+        if !link::ignored_for_lto(sess, crate_info, cnum) {
-+            rlib_files.push(path.to_path_buf());
++    for cgu in cgus {
++        let config = config_for(cgcx, allocator_config, cgu.kind);
++        let module = parse_and_optimize(sess, cgcx, tm_factory, cgu, config, &shared_emitter);
++
++        if thin_local && cgu.kind == ModuleKind::Allocator {
++            let compiled = back::write::codegen(cgcx, &sess.prof, &shared_emitter, module, config);
++            compiled_modules.allocator_module = Some(compiled);
++            continue;
 +        }
-+    });
 +
-+    let needs_thin = cgus
-+        .iter()
-+        .map(|cgu| {
-+            let config = config_for(cgcx, allocator_config, cgu.kind);
-+            let module = parse_and_optimize(sess, cgcx, tm_factory, cgu, config, &shared_emitter);
-+            ThinLtoInput::Red {
-+                name: module.name,
-+                buffer: SerializedModule::Local(ModuleBuffer::new(
-+                    module.module_llvm.llmod(),
-+                    true,
-+                )),
-+            }
-+        })
-+        .collect();
++        needs_thin.push(ThinLtoInput::Red {
++            name: module.name,
++            buffer: SerializedModule::Local(ModuleBuffer::new(module.module_llvm.llmod(), true)),
++        });
++    }
 +
-+    do_thin_lto::<LlvmCodegenBackend>(
++    // Both the exported-symbol set and the list of upstream rlibs whose bitcode participates
++    // in LTO are derived from the frontend, so they travel in the serialized `CrateInfo`
++    // (the rlib list is empty for `thin-local`, as upstream computes it).
++    compiled_modules.modules.extend(do_thin_lto::<LlvmCodegenBackend>(
 +        cgcx,
 +        &sess.prof,
 +        shared_emitter,
 +        Arc::clone(tm_factory),
-+        Arc::new(exported),
-+        rlib_files,
++        &crate_info.exported_symbols_for_lto,
++        &crate_info.each_linked_rlib_file_for_lto,
 +        needs_thin,
-+    )
++    ));
 +}
 +
 +fn config_for<'a>(
@@ -288,16 +277,15 @@ index 00000000000..d70da05b47c
 +                }
 +            }
 +        }
-+        // ThinLTO folds every module (incl. the allocator) into `modules`.
 +        ComputedLtoType::Thin => {
-+            compiled_modules.modules = thin_lto_codegen(
++            thin_lto_codegen(
 +                sess,
 +                &cgcx,
 +                &tm_factory,
-+                dir,
 +                &cgus,
 +                &crate_info,
 +                &allocator_config,
++                &mut compiled_modules,
 +                shared_emitter.clone(),
 +            );
 +        }
@@ -336,10 +324,10 @@ index 00000000000..d70da05b47c
 +    }
 +}
 diff --git a/compiler/rustc_codegen_llvm/src/lib.rs b/compiler/rustc_codegen_llvm/src/lib.rs
-index ea802e96633..e66b9a2ee4a 100644
+index a697f8fe70b..280976dd50b 100644
 --- a/compiler/rustc_codegen_llvm/src/lib.rs
 +++ b/compiler/rustc_codegen_llvm/src/lib.rs
-@@ -19,7 +19,7 @@
+@@ -18,7 +18,7 @@
  use std::any::Any;
  use std::ffi::CStr;
  use std::mem::ManuallyDrop;
@@ -348,7 +336,7 @@ index ea802e96633..e66b9a2ee4a 100644
  
  use back::owned_target_machine::OwnedTargetMachine;
  use back::write::{create_informational_target_machine, create_target_machine};
-@@ -393,6 +393,10 @@ fn link(
+@@ -401,6 +401,10 @@ fn link(
              self.name(),
          );
      }
@@ -360,10 +348,10 @@ index ea802e96633..e66b9a2ee4a 100644
  
  pub struct ModuleLlvm {
 diff --git a/compiler/rustc_codegen_ssa/src/back/write.rs b/compiler/rustc_codegen_ssa/src/back/write.rs
-index 82d7e23602e..916d4abda02 100644
+index 7b22ac231df..7b12d03e4ed 100644
 --- a/compiler/rustc_codegen_ssa/src/back/write.rs
 +++ b/compiler/rustc_codegen_ssa/src/back/write.rs
-@@ -115,7 +115,14 @@ pub struct ModuleConfig {
+@@ -113,7 +113,14 @@ pub struct ModuleConfig {
  }
  
  impl ModuleConfig {
@@ -379,7 +367,7 @@ index 82d7e23602e..916d4abda02 100644
          // If it's a regular module, use `$regular`, otherwise use `$other`.
          // `$regular` and `$other` are evaluated lazily.
          macro_rules! if_regular {
-@@ -124,7 +131,6 @@ macro_rules! if_regular {
+@@ -122,7 +129,6 @@ macro_rules! if_regular {
              };
          }
  
@@ -387,19 +375,29 @@ index 82d7e23602e..916d4abda02 100644
          let opt_level_and_size = if_regular!(Some(sess.opts.optimize), None);
  
          let save_temps = sess.opts.cg.save_temps;
-@@ -155,7 +161,10 @@ macro_rules! if_regular {
-             // `#![no_builtins]` is assumed to not participate in LTO and
-             // instead goes on to generate object code.
+@@ -137,7 +143,7 @@ macro_rules! if_regular {
+             EmitObj::None
+         } else if sess.target.obj_is_bitcode
+             || (sess.opts.cg.linker_plugin_lto.enabled()
+-                && (!no_builtins || tcx.sess.is_sanitizer_cfi_enabled()))
++                && (!no_builtins || sess.is_sanitizer_cfi_enabled()))
+         {
+             // This case is selected if the target uses objects as bitcode, or
+             // if linker plugin LTO is enabled. In the linker plugin LTO case
+@@ -163,7 +169,11 @@ macro_rules! if_regular {
+             // `#![no_builtins]` crate must still use rustc's `EmitObj::Bitcode`
+             // path (and emit LLVM bitcode in the `.o` for linker-based LTO).
              EmitObj::Bitcode
--        } else if need_bitcode_in_object(tcx) {
-+        } else if sess.opts.cg.embed_bitcode
+-        } else if need_bitcode_in_object(tcx) || sess.target.requires_lto {
++        } else if (sess.opts.cg.embed_bitcode
 +            && crate_types.contains(&CrateType::Rlib)
-+            && sess.opts.output_types.contains_key(&OutputType::Exe)
++            && sess.opts.output_types.contains_key(&OutputType::Exe))
++            || sess.target.requires_lto
 +        {
              EmitObj::ObjectCode(BitcodeSection::Full)
          } else {
              EmitObj::ObjectCode(BitcodeSection::None)
-@@ -351,6 +360,10 @@ pub struct CodegenContext {
+@@ -354,6 +364,10 @@ pub struct CodegenContext {
      ///
      /// Depends on [`ExtraBackendMethods::supports_parallel()`] and `-Zno_parallel_backend`.
      pub parallel: bool,
@@ -410,8 +408,8 @@ index 82d7e23602e..916d4abda02 100644
  }
  
  fn generate_thin_lto_work<B: WriteBackendMethods>(
-@@ -405,13 +418,6 @@ enum MaybeLtoModules<B: WriteBackendMethods> {
-     },
+@@ -398,13 +412,6 @@ enum MaybeLtoModules<B: WriteBackendMethods> {
+     ThinLto { cgcx: CodegenContext, needs_thin_lto: Vec<ThinLtoInput<B>> },
  }
  
 -fn need_bitcode_in_object(tcx: TyCtxt<'_>) -> bool {
@@ -424,7 +422,7 @@ index 82d7e23602e..916d4abda02 100644
  fn need_pre_lto_bitcode_for_incr_comp(sess: &Session) -> bool {
      if sess.opts.incremental.is_none() {
          return false;
-@@ -433,8 +439,10 @@ pub(crate) fn start_async_codegen<B: ExtraBackendMethods>(
+@@ -425,8 +432,10 @@ pub(crate) fn start_async_codegen<B: ExtraBackendMethods>(
  
      let no_builtins = find_attr!(tcx, crate, NoBuiltins);
  
@@ -437,7 +435,7 @@ index 82d7e23602e..916d4abda02 100644
  
      let (shared_emitter, shared_emitter_main) = SharedEmitter::new();
      let (codegen_worker_send, codegen_worker_receive) = channel();
-@@ -784,13 +792,13 @@ pub enum ThinLtoInput<B: WriteBackendMethods> {
+@@ -771,13 +780,13 @@ pub enum ThinLtoInput<B: WriteBackendMethods> {
  }
  
  /// Actual LTO type we end up choosing based on multiple factors.
@@ -453,7 +451,7 @@ index 82d7e23602e..916d4abda02 100644
      sess_lto: &Lto,
      linker_does_lto: bool,
      sess_crate_types: &[CrateType],
-@@ -817,6 +825,34 @@ pub(crate) fn compute_per_cgu_lto_type(
+@@ -804,6 +813,34 @@ pub(crate) fn compute_per_cgu_lto_type(
      }
  }
  
@@ -488,7 +486,7 @@ index 82d7e23602e..916d4abda02 100644
  fn execute_optimize_work_item<B: WriteBackendMethods>(
      cgcx: &CodegenContext,
      prof: &SelfProfilerRef,
-@@ -825,6 +861,10 @@ fn execute_optimize_work_item<B: WriteBackendMethods>(
+@@ -812,6 +849,10 @@ fn execute_optimize_work_item<B: WriteBackendMethods>(
  ) -> WorkItemResult<B> {
      let _timer = prof.generic_activity_with_arg("codegen_module_optimize", &*module.name);
  
@@ -499,7 +497,7 @@ index 82d7e23602e..916d4abda02 100644
      B::optimize(cgcx, prof, &shared_emitter, &mut module, &cgcx.module_config);
  
      // After we've done the initial round of optimizations we need to
-@@ -989,7 +1029,7 @@ fn do_fat_lto<B: WriteBackendMethods>(
+@@ -967,7 +1008,7 @@ fn do_fat_lto<B: WriteBackendMethods>(
      )
  }
  
@@ -508,32 +506,15 @@ index 82d7e23602e..916d4abda02 100644
      cgcx: &CodegenContext,
      prof: &SelfProfilerRef,
      shared_emitter: SharedEmitter,
-@@ -1265,6 +1305,16 @@ fn start_executing_work<B: ExtraBackendMethods>(
-     let exported_symbols_for_lto =
-         Arc::new(lto::exported_symbols_for_lto(tcx, &each_linked_rlib_for_lto));
- 
-+    // `-Zoffload-emit`: these LTO symbols are derived from the frontend, which the resuming
-+    // `-Zoffload-codegen` step does not have. Serialize them (one per line) so that step can
-+    // run ThinLTO. Empty when not doing LTO.
-+    if let Some(dir) = &sess.opts.unstable_opts.offload_emit {
-+        let path = dir.join("lto-symbols");
-+        if let Err(err) = fs::write(&path, exported_symbols_for_lto.join("\n")) {
-+            sess.dcx().fatal(format!("failed to write `{}`: {err}", path.display()));
-+        }
-+    }
-+
-     // First up, convert our jobserver into a helper thread so we can use normal
-     // mpsc channels to manage our messages and such.
-     // After we've requested tokens then we'll, when we can,
-@@ -1319,6 +1369,7 @@ fn start_executing_work<B: ExtraBackendMethods>(
+@@ -1279,6 +1320,7 @@ fn start_executing_work<B: ExtraBackendMethods>(
+         split_dwarf_kind: tcx.sess.opts.unstable_opts.split_dwarf_kind,
          parallel: backend.supports_parallel() && !sess.opts.unstable_opts.no_parallel_backend,
          pointer_size: tcx.data_layout.pointer_size(),
-         invocation_temp: sess.invocation_temp.clone(),
 +        offload_emit: sess.opts.unstable_opts.offload_emit.clone(),
      };
  
      // This is the "main loop" of parallel work happening for parallel codegen.
-@@ -1501,7 +1552,11 @@ enum CodegenState {
+@@ -1461,7 +1503,11 @@ enum CodegenState {
  
          let mut llvm_start_time: Option<VerboseTimingGuard<'_>> = None;
  
@@ -546,7 +527,7 @@ index 82d7e23602e..916d4abda02 100644
              B::optimize(&cgcx, &prof, &shared_emitter, allocator_module, &allocator_config);
          }
  
-@@ -1806,8 +1861,11 @@ enum CodegenState {
+@@ -1756,8 +1802,11 @@ enum CodegenState {
  
          Ok(MaybeLtoModules::NoLto(CompiledModules {
              modules: compiled_modules,
@@ -560,7 +541,7 @@ index 82d7e23602e..916d4abda02 100644
              }),
          }))
      };
-@@ -1985,7 +2043,7 @@ pub struct SharedEmitterMain {
+@@ -1935,7 +1984,7 @@ pub struct SharedEmitterMain {
  }
  
  impl SharedEmitter {
@@ -569,7 +550,7 @@ index 82d7e23602e..916d4abda02 100644
          let (sender, receiver) = channel();
  
          (SharedEmitter { sender }, SharedEmitterMain { receiver })
-@@ -2033,7 +2091,7 @@ fn source_map(&self) -> Option<&SourceMap> {
+@@ -1983,7 +2032,7 @@ fn source_map(&self) -> Option<&SourceMap> {
  }
  
  impl SharedEmitterMain {
@@ -578,7 +559,7 @@ index 82d7e23602e..916d4abda02 100644
          loop {
              let message = if blocking {
                  match self.receiver.recv() {
-@@ -2232,6 +2290,13 @@ pub fn join(self, sess: &Session) -> (CompiledModules, FxIndexMap<WorkProductId,
+@@ -2176,6 +2225,13 @@ pub fn join(
          // out deterministic results.
          compiled_modules.modules.sort_by(|a, b| a.name.cmp(&b.name));
  
@@ -593,10 +574,10 @@ index 82d7e23602e..916d4abda02 100644
              copy_all_cgu_workproducts_to_incr_comp_cache_dir(sess, &compiled_modules);
          produce_final_output_artifacts(sess, &compiled_modules, &self.output_filenames);
 diff --git a/compiler/rustc_codegen_ssa/src/lib.rs b/compiler/rustc_codegen_ssa/src/lib.rs
-index 26e506219e5..738edc93647 100644
+index c7446bd784b..797f685a009 100644
 --- a/compiler/rustc_codegen_ssa/src/lib.rs
 +++ b/compiler/rustc_codegen_ssa/src/lib.rs
-@@ -342,7 +342,10 @@ pub fn deserialize_rlink(
+@@ -353,7 +353,10 @@ pub fn deserialize_rlink(
              return Err(CodegenError::CorruptFile);
          };
          let rustc_version = decoder.read_str();
@@ -609,7 +590,7 @@ index 26e506219e5..738edc93647 100644
                  rustc_version: rustc_version.to_string(),
              });
 diff --git a/compiler/rustc_codegen_ssa/src/traits/backend.rs b/compiler/rustc_codegen_ssa/src/traits/backend.rs
-index 7b95562ddda..d2e1953d04f 100644
+index cbb75836f97..69b00e80028 100644
 --- a/compiler/rustc_codegen_ssa/src/traits/backend.rs
 +++ b/compiler/rustc_codegen_ssa/src/traits/backend.rs
 @@ -1,5 +1,6 @@
@@ -619,7 +600,7 @@ index 7b95562ddda..d2e1953d04f 100644
  
  use rustc_ast::expand::allocator::AllocatorMethod;
  use rustc_data_structures::fx::FxIndexMap;
-@@ -141,6 +142,14 @@ fn link(
+@@ -154,6 +155,14 @@ fn link(
              self.name(),
          );
      }
@@ -635,10 +616,10 @@ index 7b95562ddda..d2e1953d04f 100644
  
  pub trait ExtraBackendMethods:
 diff --git a/compiler/rustc_driver_impl/src/lib.rs b/compiler/rustc_driver_impl/src/lib.rs
-index bb9c63d2243..cd2bb44653c 100644
+index 31353d1eac0..d0cb16dc9b0 100644
 --- a/compiler/rustc_driver_impl/src/lib.rs
 +++ b/compiler/rustc_driver_impl/src/lib.rs
-@@ -268,6 +268,13 @@ pub fn run_compiler(at_args: &[String], callbacks: &mut (dyn Callbacks + Send))
+@@ -269,6 +269,13 @@ pub fn run_compiler(at_args: &[String], callbacks: &mut (dyn Callbacks + Send))
              return early_exit();
          }
  
@@ -653,10 +634,10 @@ index bb9c63d2243..cd2bb44653c 100644
          // Everything else is parsed during macro expansion.
          let mut krate = passes::parse(sess);
 diff --git a/compiler/rustc_interface/src/queries.rs b/compiler/rustc_interface/src/queries.rs
-index 170393f3b81..79072e65cf7 100644
+index 20ac6e258ed..a44463ba9b9 100644
 --- a/compiler/rustc_interface/src/queries.rs
 +++ b/compiler/rustc_interface/src/queries.rs
-@@ -84,6 +84,27 @@ pub fn link(self, sess: &Session, codegen_backend: &dyn CodegenBackend) {
+@@ -103,6 +103,27 @@ pub fn link(self, sess: &Session, codegen_backend: &dyn CodegenBackend) {
  
          sess.dcx().abort_if_errors();
  
@@ -685,10 +666,10 @@ index 170393f3b81..79072e65cf7 100644
  
          sess.time("serialize_work_products", || {
 diff --git a/compiler/rustc_session/src/options.rs b/compiler/rustc_session/src/options.rs
-index 027a7045791..7f097690abe 100644
+index aa9331ee8f6..1c01c176cba 100644
 --- a/compiler/rustc_session/src/options.rs
 +++ b/compiler/rustc_session/src/options.rs
-@@ -2551,6 +2551,18 @@ pub(crate) fn parse_assert_incr_state(
+@@ -2512,6 +2512,18 @@ pub(crate) fn parse_assert_incr_state(
          Mandatory setting:
          `=Enable`
          Currently the only option available"),
@@ -707,6 +688,3 @@ index 027a7045791..7f097690abe 100644
      on_broken_pipe: OnBrokenPipe = (OnBrokenPipe::Default, parse_on_broken_pipe, [TRACKED],
          "behavior of std::io::ErrorKind::BrokenPipe (SIGPIPE)"),
      osx_rpath_install_name: bool = (false, parse_bool, [TRACKED],
--- 
-2.55.0
-
