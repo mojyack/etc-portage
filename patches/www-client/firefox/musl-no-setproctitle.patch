@@ -1,0 +1,16 @@
+--- a/ipc/glue/SetProcessTitle.cpp
++++ b/ipc/glue/SetProcessTitle.cpp
+@@ -6,7 +6,12 @@
+ 
+ #include "nsString.h"
+ 
+-#ifdef XP_LINUX
++// setproctitle() rewrites the original argv/environ block in place.  musl's
++// dynamic linker keeps pointing at the LD_LIBRARY_PATH bytes in that block
++// rather than copying them, so after a fork server child sets its title,
++// dlopen() searches a garbage path and can pick up mismatched libraries
++// (e.g. an installed libmozavutil.so instead of the one next to libxul).
++#if defined(XP_LINUX) && (defined(__GLIBC__) || defined(ANDROID))
+ 
+ #  include "base/set_process_title_linux.h"
+ #  define HAVE_SETPROCTITLE
