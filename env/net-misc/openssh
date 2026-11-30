@@ -1,0 +1,19 @@
+post_pkg_postinst() {
+    [[ ${ROOT:-/} == / ]] || return 0
+    local d=/run/daemons/sshd
+    [[ -e $d/state && $(<"$d/state") == up ]] || return 0
+
+    if ! /usr/sbin/sshd -t; then
+        ewarn "sshd -t failed; sshd NOT restarted. Fix the config and restart it manually."
+        return 0
+    fi
+
+    einfo "Restarting sshd via daemonfs"
+    echo down > "$d/state" || { ewarn "failed to stop sshd"; return 0; }
+    local i
+    for i in {1..50}; do
+        [[ $(<"$d/state") == down ]] && break
+        sleep 0.1
+    done
+    echo up > "$d/state" || ewarn "failed to start sshd; restart it manually!"
+}
