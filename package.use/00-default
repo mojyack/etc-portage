@@ -37,7 +37,7 @@ media-libs/harfbuzz         glib truetype
 sys-kernel/gentoo-sources   symlink experimental
 media-gfx/imagemagick       jpeg png webp heif xml cxx
 media-sound/sox             flac ogg
-x11-terms/alacritty         wayland
+gui-terms/alacritty         wayland
 media-fonts/fontawesome     otf
 media-libs/mesa             gallium gles2 wayland zstd
 sys-apps/net-tools          hostname

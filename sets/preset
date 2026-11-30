@@ -30,5 +30,5 @@ sys-apps/pciutils
 sys-apps/usbutils
 sys-auth/seatd
 sys-libs/timezone-data
-x11-terms/alacritty
+gui-terms/alacritty
 x11-themes/gnome-themes-standard
