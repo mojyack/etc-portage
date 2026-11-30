@@ -45,6 +45,8 @@ sys-libs/binutils-libs      cpp-no-unused-command-line-argument
 # which causes a linker error because some llvm static library (e.g. libLLVMSupport.a) is a llvm-ir object.
 # why lld can handle this?
 llvm-core/lldb              force-lld
+# same as lldb: mlir-23 filter-lto, mold can't read the llvm-ir static libs
+llvm-core/mlir              force-lld
 # duplicate symbol: __llvm_profile_raw_version
 app-arch/xz-utils           force-lld
 # "unknown linker script token" at src/gx_head/guitarix.lds
