@@ -1,0 +1,10 @@
+--- a/gtk3/utils.h	2026-11-28 04:21:47.000000000 +0900
++++ b/gtk3/utils.h	2026-12-15 18:49:34.356899587 +0900
+@@ -10,6 +10,7 @@
+ #include "fcitxflags.h"
+ #include <cairo.h>
+ #include <glib-object.h>
++#include <cstdlib>
+ #include <memory>
+ #include <utility>
+ 
