@@ -1,0 +1,11 @@
+--- a/src/common.h	2026-12-16 11:51:27.669834683 +0900
++++ b/src/common.h	2026-12-16 11:51:27.685986922 +0900
+@@ -98,4 +98,8 @@
+ #  include <sys/types.h>
+ #endif
+ 
++#ifdef __cplusplus
++#  include <iterator>
++#endif // __cplusplus
++
+ #endif // D_COMMON_H
