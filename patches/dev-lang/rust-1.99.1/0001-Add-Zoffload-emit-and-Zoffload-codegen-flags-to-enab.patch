@@ -1,4 +1,4 @@
-From 1eb70a529d6d6de9ae1ed31f9d1f832cf38bc124 Mon Sep 17 00:00:00 2001
+From 3e76e4dfcd94e4442180036e157bab5f3bef0a67 Mon Sep 17 00:00:00 2001
 From: mojyack <mojyack@gmail.com>
 Date: Mon, 30 Nov 2026 14:31:09 +0900
 Subject: [PATCH] Add -Zoffload-emit and -Zoffload-codegen flags to enable
@@ -15,14 +15,15 @@ pipeline into three distinct phases for distributed compilation:
 ---
  compiler/rustc_codegen_llvm/src/back/mod.rs   |   1 +
  .../src/back/offload_codegen.rs               | 285 ++++++++++++++++++
- compiler/rustc_codegen_llvm/src/lib.rs        |   6 +-
- compiler/rustc_codegen_ssa/src/back/write.rs  |  99 ++++--
+ compiler/rustc_codegen_llvm/src/lib.rs        |  17 +-
+ compiler/rustc_codegen_ssa/src/back/write.rs  |  98 ++++--
  compiler/rustc_codegen_ssa/src/lib.rs         |   5 +-
  .../rustc_codegen_ssa/src/traits/backend.rs   |   9 +
+ .../rustc_codegen_ssa/src/traits/write.rs     |   9 +-
  compiler/rustc_driver_impl/src/lib.rs         |   7 +
  compiler/rustc_interface/src/queries.rs       |  21 ++
  compiler/rustc_session/src/options.rs         |  12 +
- 9 files changed, 422 insertions(+), 23 deletions(-)
+ 10 files changed, 440 insertions(+), 24 deletions(-)
  create mode 100644 compiler/rustc_codegen_llvm/src/back/offload_codegen.rs
 
 diff --git a/compiler/rustc_codegen_llvm/src/back/mod.rs b/compiler/rustc_codegen_llvm/src/back/mod.rs
@@ -328,7 +329,7 @@ index 00000000000..3a13147d6d1
 +    }
 +}
 diff --git a/compiler/rustc_codegen_llvm/src/lib.rs b/compiler/rustc_codegen_llvm/src/lib.rs
-index 552a91ffee0..bc44afc7653 100644
+index 552a91ffee0..15bd9d17175 100644
 --- a/compiler/rustc_codegen_llvm/src/lib.rs
 +++ b/compiler/rustc_codegen_llvm/src/lib.rs
 @@ -18,7 +18,7 @@
@@ -340,7 +341,25 @@ index 552a91ffee0..bc44afc7653 100644
  
  use back::owned_target_machine::OwnedTargetMachine;
  use back::write::{create_informational_target_machine, create_target_machine};
-@@ -457,6 +457,10 @@ fn link(
+@@ -206,6 +206,17 @@ fn codegen(
+     fn serialize_module(module: Self::Module, is_thin: bool) -> Self::ModuleBuffer {
+         back::lto::ModuleBuffer::new(module.llmod(), is_thin)
+     }
++    fn write_offload_bitcode(module: Self::Module, path: &Path) -> std::io::Result<()> {
++        // `LLVMRustModuleSerialize` runs `AssignGUIDPass` (LLVM >= 23) and forces a full LTO
++        // summary. With `!guid` metadata attached before optimization, the (thin-local) LTO
++        // run of the codegen step internalizes and drops definitions that other CGUs still
++        // reference, so write the module verbatim like the pre-1.99 serializer did.
++        let path_c = rustc_fs_util::path_to_c_string(path);
++        if unsafe { llvm::LLVMWriteBitcodeToFile(module.llmod(), path_c.as_ptr()) } != 0 {
++            return Err(std::io::Error::other("LLVMWriteBitcodeToFile failed"));
++        }
++        Ok(())
++    }
+ }
+ 
+ impl LlvmCodegenBackend {
+@@ -457,6 +468,10 @@ fn link(
              self.name(),
          );
      }
@@ -352,7 +371,7 @@ index 552a91ffee0..bc44afc7653 100644
  
  pub struct ModuleLlvm {
 diff --git a/compiler/rustc_codegen_ssa/src/back/write.rs b/compiler/rustc_codegen_ssa/src/back/write.rs
-index 2eaceb68a67..58d1dc95e71 100644
+index 2eaceb68a67..ce1696f9102 100644
 --- a/compiler/rustc_codegen_ssa/src/back/write.rs
 +++ b/compiler/rustc_codegen_ssa/src/back/write.rs
 @@ -114,7 +114,14 @@ pub struct ModuleConfig {
@@ -455,7 +474,7 @@ index 2eaceb68a67..58d1dc95e71 100644
      sess_lto: &Lto,
      linker_does_lto: bool,
      sess_crate_types: &[CrateType],
-@@ -823,6 +832,35 @@ pub(crate) fn compute_per_cgu_lto_type(
+@@ -823,6 +832,34 @@ pub(crate) fn compute_per_cgu_lto_type(
      }
  }
  
@@ -471,8 +490,7 @@ index 2eaceb68a67..58d1dc95e71 100644
 +    shared_emitter: &SharedEmitter,
 +) -> CompiledModule {
 +    let bytecode = dir.join(format!("{}.bc", module.name));
-+    let buffer = B::serialize_module(module.module_llvm, false);
-+    if let Err(err) = fs::write(&bytecode, buffer.data()) {
++    if let Err(err) = B::write_offload_bitcode(module.module_llvm, &bytecode) {
 +        shared_emitter.fatal(&format!("failed to write `{}`: {err}", bytecode.display()));
 +    }
 +    CompiledModule {
@@ -491,7 +509,7 @@ index 2eaceb68a67..58d1dc95e71 100644
  fn execute_optimize_work_item<B: WriteBackendMethods>(
      cgcx: &CodegenContext,
      prof: &SelfProfilerRef,
-@@ -831,6 +869,10 @@ fn execute_optimize_work_item<B: WriteBackendMethods>(
+@@ -831,6 +868,10 @@ fn execute_optimize_work_item<B: WriteBackendMethods>(
  ) -> WorkItemResult<B> {
      let _timer = prof.generic_activity_with_arg("codegen_module_optimize", &*module.name);
  
@@ -502,7 +520,7 @@ index 2eaceb68a67..58d1dc95e71 100644
      B::optimize(cgcx, prof, &shared_emitter, &mut module, &cgcx.module_config);
  
      // After we've done the initial round of optimizations we need to
-@@ -998,7 +1040,7 @@ fn do_fat_lto<B: WriteBackendMethods>(
+@@ -998,7 +1039,7 @@ fn do_fat_lto<B: WriteBackendMethods>(
      )
  }
  
@@ -511,7 +529,7 @@ index 2eaceb68a67..58d1dc95e71 100644
      cgcx: &CodegenContext,
      prof: &SelfProfilerRef,
      shared_emitter: SharedEmitter,
-@@ -1320,6 +1362,7 @@ fn start_executing_work<B: WriteBackendMethods>(
+@@ -1320,6 +1361,7 @@ fn start_executing_work<B: WriteBackendMethods>(
          split_dwarf_kind: tcx.sess.opts.unstable_opts.split_dwarf_kind,
          parallel,
          pointer_size: tcx.data_layout.pointer_size(),
@@ -519,7 +537,7 @@ index 2eaceb68a67..58d1dc95e71 100644
      };
  
      // This is the "main loop" of parallel work happening for parallel codegen.
-@@ -1502,7 +1545,11 @@ enum CodegenState {
+@@ -1502,7 +1544,11 @@ enum CodegenState {
  
          let mut llvm_start_time: Option<VerboseTimingGuard<'_>> = None;
  
@@ -532,7 +550,7 @@ index 2eaceb68a67..58d1dc95e71 100644
              B::optimize(&cgcx, &prof, &shared_emitter, allocator_module, &allocator_config);
          }
  
-@@ -1800,8 +1847,11 @@ enum CodegenState {
+@@ -1800,8 +1846,11 @@ enum CodegenState {
  
          Ok(MaybeLtoModules::NoLto(CompiledModules {
              modules: compiled_modules,
@@ -546,7 +564,7 @@ index 2eaceb68a67..58d1dc95e71 100644
              }),
          }))
      };
-@@ -1980,7 +2030,7 @@ pub struct SharedEmitterMain {
+@@ -1980,7 +2029,7 @@ pub struct SharedEmitterMain {
  }
  
  impl SharedEmitter {
@@ -555,7 +573,7 @@ index 2eaceb68a67..58d1dc95e71 100644
          let (sender, receiver) = channel();
  
          (SharedEmitter { sender }, SharedEmitterMain { receiver })
-@@ -2028,7 +2078,7 @@ fn source_map(&self) -> Option<&SourceMap> {
+@@ -2028,7 +2077,7 @@ fn source_map(&self) -> Option<&SourceMap> {
  }
  
  impl SharedEmitterMain {
@@ -564,7 +582,7 @@ index 2eaceb68a67..58d1dc95e71 100644
          loop {
              let message = if blocking {
                  match self.receiver.recv() {
-@@ -2222,6 +2272,13 @@ pub fn join(
+@@ -2222,6 +2271,13 @@ pub fn join(
          // out deterministic results.
          compiled_modules.modules.sort_by(|a, b| a.name.cmp(&b.name));
  
@@ -620,6 +638,32 @@ index 36f4d858d0b..ceb799187f7 100644
  }
  
  pub trait ExtraBackendMethods: Send + Sync + DynSend + DynSync {
+diff --git a/compiler/rustc_codegen_ssa/src/traits/write.rs b/compiler/rustc_codegen_ssa/src/traits/write.rs
+index 5bd5b272754..e89d37e0746 100644
+--- a/compiler/rustc_codegen_ssa/src/traits/write.rs
++++ b/compiler/rustc_codegen_ssa/src/traits/write.rs
+@@ -1,6 +1,6 @@
+ use std::any::Any;
+ use std::convert::Infallible;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ 
+ use rustc_data_structures::profiling::SelfProfilerRef;
+ use rustc_errors::DiagCtxtHandle;
+@@ -78,6 +78,13 @@ fn codegen(
+         config: &ModuleConfig,
+     ) -> CompiledModule;
+     fn serialize_module(module: Self::Module, is_thin: bool) -> Self::ModuleBuffer;
++    /// Backend offload (`-Zoffload-emit`): write a not yet optimized module to `path` as
++    /// plain bitcode, without any of the LTO-specific processing `serialize_module` may do
++    /// (e.g. assigning GUIDs or attaching a summary), so that `-Zoffload-codegen` sees the
++    /// same module the in-process pipeline would have optimized.
++    fn write_offload_bitcode(module: Self::Module, path: &Path) -> std::io::Result<()> {
++        std::fs::write(path, Self::serialize_module(module, false).data())
++    }
+ }
+ 
+ pub trait ModuleBufferMethods: Send + Sync {
 diff --git a/compiler/rustc_driver_impl/src/lib.rs b/compiler/rustc_driver_impl/src/lib.rs
 index e2c9f3f909b..f030dc6ed66 100644
 --- a/compiler/rustc_driver_impl/src/lib.rs
@@ -693,3 +737,6 @@ index 3c3f1d69fe2..b8b97c051e1 100644
      on_broken_pipe: OnBrokenPipe = (OnBrokenPipe::Default, parse_on_broken_pipe, [TRACKED],
          "behavior of std::io::ErrorKind::BrokenPipe (SIGPIPE)"),
      osx_rpath_install_name: bool = (false, parse_bool, [TRACKED],
+-- 
+2.56.1
+
