@@ -3,6 +3,14 @@ post_pkg_postinst() {
     local d=/run/daemons/sshd
     [[ -e $d/state && $(<"$d/state") == up ]] || return 0
 
+    # in a chroot (e.g. updated from another machine), /run/daemons is the chroot host's:
+    # do not restart its sshd. the real host's sshd has to be restarted there
+    local pid=$(<"$d/pid")
+    if [[ -e /proc/$pid/root ]] && ! [[ /proc/$pid/root -ef / ]]; then
+        ewarn "sshd (pid $pid) runs in another root (in a chroot?); NOT restarted. Restart sshd on the real host."
+        return 0
+    fi
+
     if ! /usr/sbin/sshd -t; then
         ewarn "sshd -t failed; sshd NOT restarted. Fix the config and restart it manually."
         return 0
