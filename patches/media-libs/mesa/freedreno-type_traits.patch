@@ -1,0 +1,13 @@
+freedreno_common.h uses std::underlying_type_t without including <type_traits>.
+libc++ 23 no longer provides it transitively through <tuple>.
+
+--- a/src/freedreno/common/freedreno_common.h
++++ b/src/freedreno/common/freedreno_common.h
+@@ -12,6 +12,7 @@
+ #ifdef __cplusplus
+ 
+ #include <tuple>
++#include <type_traits>
+ 
+ #define __FD_GPU_GENS A6XX, A7XX, A8XX
+ 
