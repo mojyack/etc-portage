@@ -1,0 +1,663 @@
+From 18581bb777508de66f94243f6e63ba5702ac70d8 Mon Sep 17 00:00:00 2001
+From: mojyack <mojyack@gmail.com>
+Date: Wed, 23 Dec 2026 15:43:26 +0900
+Subject: [PATCH] Batch text rendering by atlas texture
+
+Changing the atlas texture used to flush the batch, so lines alternating
+between glyphs from different atlases caused an upload and a set of draw calls
+for every change. Each upload overwrote the start of the same buffer, which
+forces some drivers to copy the whole buffer every time.
+
+Group the items by texture instead, orphan the buffer before the upload, and
+draw all backgrounds before any text. The latter also fixes glyphs being
+covered by the background of a zero-width character from another atlas.
+---
+ alacritty/src/renderer/text/gles2.rs | 122 +++++++++--------
+ alacritty/src/renderer/text/glsl3.rs | 188 ++++++++++++++-------------
+ alacritty/src/renderer/text/mod.rs   | 116 +++++++++++++++--
+ 3 files changed, 263 insertions(+), 163 deletions(-)
+
+diff --git a/alacritty/src/renderer/text/gles2.rs b/alacritty/src/renderer/text/gles2.rs
+index 428628bc..48876b02 100644
+--- a/alacritty/src/renderer/text/gles2.rs
++++ b/alacritty/src/renderer/text/gles2.rs
+@@ -15,7 +15,7 @@ use crate::renderer::{Error, GlExtensions};
+ 
+ use super::atlas::{ATLAS_SIZE, Atlas};
+ use super::{
+-    Glyph, LoadGlyph, LoaderApi, RenderingGlyphFlags, RenderingPass, TextRenderApi,
++    AtlasGroups, Glyph, LoadGlyph, LoaderApi, RenderingGlyphFlags, RenderingPass, TextRenderApi,
+     TextRenderBatch, TextRenderer, TextShader, glsl3,
+ };
+ 
+@@ -226,18 +226,17 @@ const BATCH_MAX: usize = (u16::MAX - u16::MAX % 4) as usize;
+ 
+ #[derive(Debug)]
+ pub struct Batch {
+-    tex: GLuint,
+-    vertices: Vec<TextVertex>,
++    groups: AtlasGroups<TextVertex>,
+ }
+ 
+ impl Batch {
+     fn new() -> Self {
+-        Self { tex: 0, vertices: Vec::with_capacity(BATCH_MAX) }
++        Self { groups: AtlasGroups::new() }
+     }
+ 
+     #[inline]
+     fn len(&self) -> usize {
+-        self.vertices.len()
++        self.groups.len()
+     }
+ 
+     #[inline]
+@@ -245,23 +244,13 @@ impl Batch {
+         BATCH_MAX
+     }
+ 
+-    #[inline]
+-    fn size(&self) -> usize {
+-        self.len() * size_of::<TextVertex>()
+-    }
+-
+     #[inline]
+     fn clear(&mut self) {
+-        self.vertices.clear();
++        self.groups.clear();
+     }
+ }
+ 
+ impl TextRenderBatch for Batch {
+-    #[inline]
+-    fn tex(&self) -> GLuint {
+-        self.tex
+-    }
+-
+     #[inline]
+     fn full(&self) -> bool {
+         self.capacity() == self.len()
+@@ -273,10 +262,6 @@ impl TextRenderBatch for Batch {
+     }
+ 
+     fn add_item(&mut self, cell: &RenderableCell, glyph: &Glyph, size_info: &SizeInfo) {
+-        if self.is_empty() {
+-            self.tex = glyph.tex_id;
+-        }
+-
+         // Calculate the cell position.
+         let x = cell.point.column.0 as i16 * size_info.cell_width() as i16;
+         let y = cell.point.line as i16 * size_info.cell_height() as i16;
+@@ -312,19 +297,19 @@ impl TextRenderBatch for Batch {
+             bg_a: (cell.bg_alpha * 255.0) as u8,
+         };
+ 
+-        self.vertices.push(vertex);
++        let bottom_left = vertex;
+ 
+         vertex.y = y;
+         vertex.glyph_y = glyph_y;
+         vertex.u = glyph.uv_left;
+         vertex.v = glyph.uv_bot;
+-        self.vertices.push(vertex);
++        let top_left = vertex;
+ 
+         vertex.x = x + is_wide * size_info.cell_width() as i16;
+         vertex.glyph_x = glyph_x + glyph.width;
+         vertex.u = glyph.uv_left + glyph.uv_width;
+         vertex.v = glyph.uv_bot;
+-        self.vertices.push(vertex);
++        let top_right = vertex;
+ 
+         vertex.x = x + is_wide * size_info.cell_width() as i16;
+         vertex.y = y + size_info.cell_height() as i16;
+@@ -332,7 +317,9 @@ impl TextRenderBatch for Batch {
+         vertex.glyph_y = glyph_y + glyph.height;
+         vertex.u = glyph.uv_left + glyph.uv_width;
+         vertex.v = glyph.uv_bot + glyph.uv_height;
+-        self.vertices.push(vertex);
++        let bottom_right = vertex;
++
++        self.groups.extend(glyph.tex_id, [bottom_left, top_left, top_right, bottom_right]);
+     }
+ }
+ 
+@@ -371,58 +358,69 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
+ 
+     fn render_batch(&mut self) {
+         unsafe {
+-            gl::BufferSubData(
+-                gl::ARRAY_BUFFER,
+-                0,
+-                self.batch.size() as isize,
+-                self.batch.vertices.as_ptr() as *const _,
+-            );
+-        }
+-
+-        if *self.active_tex != self.batch.tex() {
+-            unsafe {
+-                gl::BindTexture(gl::TEXTURE_2D, self.batch.tex());
+-            }
+-            *self.active_tex = self.batch.tex();
+-        }
+-
+-        unsafe {
+-            let num_indices = (self.batch.len() / 4 * 6) as i32;
++            self.batch.groups.upload(BATCH_MAX);
+ 
+             // The rendering is inspired by
+             // https://github.com/servo/webrender/blob/master/webrender/doc/text-rendering.md.
+ 
+-            // Draw background.
++            // Draw background for all atlases at once, since it doesn't sample from them.
++            //
++            // This must happen before drawing any text, to avoid covering glyphs which extend
++            // beyond their cell.
+             self.program.set_rendering_pass(RenderingPass::Background);
+             gl::BlendFunc(gl::ONE, gl::ZERO);
+-            gl::DrawElements(gl::TRIANGLES, num_indices, gl::UNSIGNED_SHORT, ptr::null());
+-
+-            self.program.set_rendering_pass(RenderingPass::SubpixelPass1);
+-            if self.dual_source_blending {
+-                // Text rendering pass.
+-                gl::BlendFunc(gl::SRC1_COLOR, gl::ONE_MINUS_SRC1_COLOR);
+-            } else {
+-                // First text rendering pass.
+-                gl::BlendFuncSeparate(gl::ZERO, gl::ONE_MINUS_SRC_COLOR, gl::ZERO, gl::ONE);
+-                gl::DrawElements(gl::TRIANGLES, num_indices, gl::UNSIGNED_SHORT, ptr::null());
+-
+-                // Second text rendering pass.
+-                self.program.set_rendering_pass(RenderingPass::SubpixelPass2);
+-                gl::BlendFuncSeparate(gl::ONE_MINUS_DST_ALPHA, gl::ONE, gl::ZERO, gl::ONE);
+-                gl::DrawElements(gl::TRIANGLES, num_indices, gl::UNSIGNED_SHORT, ptr::null());
+-
+-                // Third text rendering pass.
+-                self.program.set_rendering_pass(RenderingPass::SubpixelPass3);
+-                gl::BlendFuncSeparate(gl::ONE, gl::ONE, gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
++            draw_quads(0, self.batch.len());
++        }
++
++        for (tex, first, vertices) in self.batch.groups.iter() {
++            let len = vertices.len();
++
++            // Bind texture if necessary.
++            if *self.active_tex != tex {
++                unsafe {
++                    gl::BindTexture(gl::TEXTURE_2D, tex);
++                }
++                *self.active_tex = tex;
+             }
+ 
+-            gl::DrawElements(gl::TRIANGLES, num_indices, gl::UNSIGNED_SHORT, ptr::null());
++            unsafe {
++                self.program.set_rendering_pass(RenderingPass::SubpixelPass1);
++                if self.dual_source_blending {
++                    // Text rendering pass.
++                    gl::BlendFunc(gl::SRC1_COLOR, gl::ONE_MINUS_SRC1_COLOR);
++                } else {
++                    // First text rendering pass.
++                    gl::BlendFuncSeparate(gl::ZERO, gl::ONE_MINUS_SRC_COLOR, gl::ZERO, gl::ONE);
++                    draw_quads(first, len);
++
++                    // Second text rendering pass.
++                    self.program.set_rendering_pass(RenderingPass::SubpixelPass2);
++                    gl::BlendFuncSeparate(gl::ONE_MINUS_DST_ALPHA, gl::ONE, gl::ZERO, gl::ONE);
++                    draw_quads(first, len);
++
++                    // Third text rendering pass.
++                    self.program.set_rendering_pass(RenderingPass::SubpixelPass3);
++                    gl::BlendFuncSeparate(gl::ONE, gl::ONE, gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
++                }
++
++                draw_quads(first, len);
++            }
+         }
+ 
+         self.batch.clear();
+     }
+ }
+ 
++/// Draw the quads made up of `len` vertices, starting at vertex `first`.
++unsafe fn draw_quads(first: usize, len: usize) {
++    // Every quad has 4 vertices and 6 indices.
++    let offset = first / 4 * 6 * size_of::<u16>();
++    let num_indices = (len / 4 * 6) as i32;
++    unsafe {
++        gl::DrawElements(gl::TRIANGLES, num_indices, gl::UNSIGNED_SHORT, offset as *const _);
++    }
++}
++
+ #[repr(C)]
+ #[derive(Debug, Copy, Clone)]
+ struct TextVertex {
+diff --git a/alacritty/src/renderer/text/glsl3.rs b/alacritty/src/renderer/text/glsl3.rs
+index 4a0399ae..8b5d56ef 100644
+--- a/alacritty/src/renderer/text/glsl3.rs
++++ b/alacritty/src/renderer/text/glsl3.rs
+@@ -15,7 +15,7 @@ use crate::renderer::shader::{ShaderProgram, ShaderVersion};
+ 
+ use super::atlas::{ATLAS_SIZE, Atlas};
+ use super::{
+-    Glyph, LoadGlyph, LoaderApi, RenderingGlyphFlags, RenderingPass, TextRenderApi,
++    AtlasGroups, Glyph, LoadGlyph, LoaderApi, RenderingGlyphFlags, RenderingPass, TextRenderApi,
+     TextRenderBatch, TextRenderer, TextShader,
+ };
+ 
+@@ -83,48 +83,7 @@ impl Glsl3Renderer {
+                 gl::STREAM_DRAW,
+             );
+ 
+-            let mut index = 0;
+-            let mut size = 0;
+-
+-            macro_rules! add_attr {
+-                ($count:expr, $gl_type:expr, $type:ty) => {
+-                    gl::VertexAttribPointer(
+-                        index,
+-                        $count,
+-                        $gl_type,
+-                        gl::FALSE,
+-                        size_of::<InstanceData>() as i32,
+-                        size as *const _,
+-                    );
+-                    gl::EnableVertexAttribArray(index);
+-                    gl::VertexAttribDivisor(index, 1);
+-
+-                    #[allow(unused_assignments)]
+-                    {
+-                        size += $count * size_of::<$type>();
+-                        index += 1;
+-                    }
+-                };
+-            }
+-
+-            // Coords.
+-            add_attr!(2, gl::UNSIGNED_SHORT, u16);
+-
+-            // Glyph offset and size.
+-            add_attr!(4, gl::SHORT, i16);
+-
+-            // UV offset.
+-            add_attr!(4, gl::FLOAT, f32);
+-
+-            // Color and cell flags.
+-            //
+-            // These are packed together because of an OpenGL driver issue on macOS, which caused a
+-            // `vec3(u8)` text color and a `u8` cell flags to increase the rendering time by a
+-            // huge margin.
+-            add_attr!(4, gl::UNSIGNED_BYTE, u8);
+-
+-            // Background color.
+-            add_attr!(4, gl::UNSIGNED_BYTE, u8);
++            set_instance_attributes(0);
+ 
+             // Cleanup.
+             gl::BindVertexArray(0);
+@@ -222,45 +181,53 @@ impl TextRenderApi<Batch> for RenderApi<'_> {
+ 
+     fn render_batch(&mut self) {
+         unsafe {
+-            gl::BufferSubData(
+-                gl::ARRAY_BUFFER,
+-                0,
+-                self.batch.size() as isize,
+-                self.batch.instances.as_ptr() as *const _,
+-            );
++            self.batch.groups.upload(BATCH_MAX);
++
++            // Draw background for all atlases at once, since it doesn't sample from them.
++            //
++            // This must happen before drawing any text, to avoid covering glyphs which extend
++            // beyond their cell.
++            self.program.set_rendering_pass(RenderingPass::Background);
++            draw_instances(self.batch.len());
++
++            self.program.set_rendering_pass(RenderingPass::SubpixelPass1);
+         }
+ 
+-        // Bind texture if necessary.
+-        if *self.active_tex != self.batch.tex() {
++        let mut attributes_offset = 0;
++        for (tex, first, instances) in self.batch.groups.iter() {
++            // Bind texture if necessary.
++            if *self.active_tex != tex {
++                unsafe {
++                    gl::BindTexture(gl::TEXTURE_2D, tex);
++                }
++                *self.active_tex = tex;
++            }
++
+             unsafe {
+-                gl::BindTexture(gl::TEXTURE_2D, self.batch.tex());
++                if attributes_offset != first {
++                    set_instance_attributes(first);
++                    attributes_offset = first;
++                }
++                draw_instances(instances.len());
+             }
+-            *self.active_tex = self.batch.tex();
+         }
+ 
+-        unsafe {
+-            self.program.set_rendering_pass(RenderingPass::Background);
+-            gl::DrawElementsInstanced(
+-                gl::TRIANGLES,
+-                6,
+-                gl::UNSIGNED_INT,
+-                ptr::null(),
+-                self.batch.len() as GLsizei,
+-            );
+-            self.program.set_rendering_pass(RenderingPass::SubpixelPass1);
+-            gl::DrawElementsInstanced(
+-                gl::TRIANGLES,
+-                6,
+-                gl::UNSIGNED_INT,
+-                ptr::null(),
+-                self.batch.len() as GLsizei,
+-            );
++        // Restore attributes for the next batch.
++        if attributes_offset != 0 {
++            unsafe { set_instance_attributes(0) };
+         }
+ 
+         self.batch.clear();
+     }
+ }
+ 
++/// Draw `len` instances from the start of the current instance attributes.
++unsafe fn draw_instances(len: usize) {
++    unsafe {
++        gl::DrawElementsInstanced(gl::TRIANGLES, 6, gl::UNSIGNED_INT, ptr::null(), len as GLsizei);
++    }
++}
++
+ impl LoadGlyph for RenderApi<'_> {
+     fn load_glyph(&mut self, rasterized: &RasterizedGlyph) -> Glyph {
+         Atlas::load_glyph(self.active_tex, self.atlas, self.current_atlas, rasterized)
+@@ -279,6 +246,57 @@ impl Drop for RenderApi<'_> {
+     }
+ }
+ 
++/// Point the instance attributes of the bound VAO at the bound `ARRAY_BUFFER`, starting with the
++/// instance `first`.
++///
++/// This is a replacement for `glDrawElementsInstancedBaseInstance`, which requires OpenGL 4.2.
++unsafe fn set_instance_attributes(first: usize) {
++    unsafe {
++        let mut index = 0;
++        let mut size = first * size_of::<InstanceData>();
++
++        macro_rules! add_attr {
++            ($count:expr, $gl_type:expr, $type:ty) => {
++                gl::VertexAttribPointer(
++                    index,
++                    $count,
++                    $gl_type,
++                    gl::FALSE,
++                    size_of::<InstanceData>() as i32,
++                    size as *const _,
++                );
++                gl::EnableVertexAttribArray(index);
++                gl::VertexAttribDivisor(index, 1);
++
++                #[allow(unused_assignments)]
++                {
++                    size += $count * size_of::<$type>();
++                    index += 1;
++                }
++            };
++        }
++
++        // Coords.
++        add_attr!(2, gl::UNSIGNED_SHORT, u16);
++
++        // Glyph offset and size.
++        add_attr!(4, gl::SHORT, i16);
++
++        // UV offset.
++        add_attr!(4, gl::FLOAT, f32);
++
++        // Color and cell flags.
++        //
++        // These are packed together because of an OpenGL driver issue on macOS, which caused a
++        // `vec3(u8)` text color and a `u8` cell flags to increase the rendering time by a
++        // huge margin.
++        add_attr!(4, gl::UNSIGNED_BYTE, u8);
++
++        // Background color.
++        add_attr!(4, gl::UNSIGNED_BYTE, u8);
++    }
++}
++
+ #[derive(Debug)]
+ #[repr(C)]
+ struct InstanceData {
+@@ -317,18 +335,12 @@ struct InstanceData {
+     bg_a: u8,
+ }
+ 
+-#[derive(Debug, Default)]
++#[derive(Debug)]
+ pub struct Batch {
+-    tex: GLuint,
+-    instances: Vec<InstanceData>,
++    groups: AtlasGroups<InstanceData>,
+ }
+ 
+ impl TextRenderBatch for Batch {
+-    #[inline]
+-    fn tex(&self) -> GLuint {
+-        self.tex
+-    }
+-
+     #[inline]
+     fn full(&self) -> bool {
+         self.capacity() == self.len()
+@@ -340,15 +352,11 @@ impl TextRenderBatch for Batch {
+     }
+ 
+     fn add_item(&mut self, cell: &RenderableCell, glyph: &Glyph, _: &SizeInfo) {
+-        if self.is_empty() {
+-            self.tex = glyph.tex_id;
+-        }
+-
+         let mut cell_flags = RenderingGlyphFlags::empty();
+         cell_flags.set(RenderingGlyphFlags::COLORED, glyph.multicolor);
+         cell_flags.set(RenderingGlyphFlags::WIDE_CHAR, cell.flags.contains(Flags::WIDE_CHAR));
+ 
+-        self.instances.push(InstanceData {
++        self.groups.extend(glyph.tex_id, [InstanceData {
+             col: cell.point.column.0 as u16,
+             row: cell.point.line as u16,
+ 
+@@ -371,19 +379,19 @@ impl TextRenderBatch for Batch {
+             bg_g: cell.bg.g,
+             bg_b: cell.bg.b,
+             bg_a: (cell.bg_alpha * 255.0) as u8,
+-        });
++        }]);
+     }
+ }
+ 
+ impl Batch {
+     #[inline]
+     pub fn new() -> Self {
+-        Self { tex: 0, instances: Vec::with_capacity(BATCH_MAX) }
++        Self { groups: AtlasGroups::new() }
+     }
+ 
+     #[inline]
+     pub fn len(&self) -> usize {
+-        self.instances.len()
++        self.groups.len()
+     }
+ 
+     #[inline]
+@@ -391,14 +399,8 @@ impl Batch {
+         BATCH_MAX
+     }
+ 
+-    #[inline]
+-    pub fn size(&self) -> usize {
+-        self.len() * size_of::<InstanceData>()
+-    }
+-
+     pub fn clear(&mut self) {
+-        self.tex = 0;
+-        self.instances.clear();
++        self.groups.clear();
+     }
+ }
+ 
+diff --git a/alacritty/src/renderer/text/mod.rs b/alacritty/src/renderer/text/mod.rs
+index 50ef476a..887bd49e 100644
+--- a/alacritty/src/renderer/text/mod.rs
++++ b/alacritty/src/renderer/text/mod.rs
+@@ -1,3 +1,5 @@
++use std::ptr;
++
+ use bitflags::bitflags;
+ use crossfont::{GlyphKey, RasterizedGlyph};
+ 
+@@ -94,6 +96,82 @@ pub trait TextRenderer<'a> {
+     }
+ }
+ 
++/// Items queued for rendering, grouped by the atlas texture they sample from.
++///
++/// Keeping one group per texture allows drawing text which alternates between multiple atlases
++/// with one upload and one set of draw calls per atlas, rather than one for every texture change.
++#[derive(Debug)]
++pub struct AtlasGroups<T> {
++    groups: Vec<(GLuint, Vec<T>)>,
++    len: usize,
++}
++
++impl<T> AtlasGroups<T> {
++    fn new() -> Self {
++        Self { groups: Vec::new(), len: 0 }
++    }
++
++    /// Total number of items in all groups.
++    #[inline]
++    fn len(&self) -> usize {
++        self.len
++    }
++
++    /// Append items to the group of a texture.
++    #[inline]
++    fn extend<const N: usize>(&mut self, tex: GLuint, items: [T; N]) {
++        self.len += N;
++
++        // The number of atlases is tiny, so a linear search is sufficient.
++        match self.groups.iter_mut().find(|(id, _)| *id == tex) {
++            Some((_, group)) => group.extend(items),
++            None => self.groups.push((tex, Vec::from(items))),
++        }
++    }
++
++    /// Iterate over all non-empty groups as `(texture, index of first item, items)`.
++    fn iter(&self) -> impl Iterator<Item = (GLuint, usize, &[T])> {
++        let mut first = 0;
++        self.groups.iter().filter(|(_, group)| !group.is_empty()).map(move |(tex, group)| {
++            let start = first;
++            first += group.len();
++            (*tex, start, group.as_slice())
++        })
++    }
++
++    /// Remove all items, keeping the allocations.
++    fn clear(&mut self) {
++        for (_, group) in &mut self.groups {
++            group.clear();
++        }
++        self.len = 0;
++    }
++
++    /// Upload all groups to the bound `ARRAY_BUFFER`, in iteration order.
++    ///
++    /// The old storage is orphaned first, since the GPU might still be reading from it. Updating
++    /// it in place would force the driver to either stall or copy the buffer.
++    unsafe fn upload(&self, capacity: usize) {
++        let item_size = size_of::<T>();
++        unsafe {
++            gl::BufferData(
++                gl::ARRAY_BUFFER,
++                (capacity * item_size) as isize,
++                ptr::null(),
++                gl::STREAM_DRAW,
++            );
++            for (_, first, items) in self.iter() {
++                gl::BufferSubData(
++                    gl::ARRAY_BUFFER,
++                    (first * item_size) as isize,
++                    size_of_val(items) as isize,
++                    items.as_ptr() as *const _,
++                );
++            }
++        }
++    }
++}
++
+ pub trait TextRenderBatch {
+     /// Check if `Batch` is empty.
+     fn is_empty(&self) -> bool;
+@@ -101,9 +179,6 @@ pub trait TextRenderBatch {
+     /// Check whether the `Batch` is full.
+     fn full(&self) -> bool;
+ 
+-    /// Get texture `Batch` is using.
+-    fn tex(&self) -> GLuint;
+-
+     /// Add item to the batch.
+     fn add_item(&mut self, cell: &RenderableCell, glyph: &Glyph, size_info: &SizeInfo);
+ }
+@@ -118,11 +193,6 @@ pub trait TextRenderApi<T: TextRenderBatch>: LoadGlyph {
+     /// Add item to the rendering queue.
+     #[inline]
+     fn add_render_item(&mut self, cell: &RenderableCell, glyph: &Glyph, size_info: &SizeInfo) {
+-        // Flush batch if tex changing.
+-        if !self.batch().is_empty() && self.batch().tex() != glyph.tex_id {
+-            self.render_batch();
+-        }
+-
+         self.batch().add_item(cell, glyph, size_info);
+ 
+         // Render batch and clear if it's full.
+@@ -219,3 +289,33 @@ fn update_projection(u_projection: GLint, size: &SizeInfo) {
+         gl::Uniform4f(u_projection, offset_x, offset_y, scale_x, scale_y);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn atlas_groups_are_contiguous() {
++        let mut groups = AtlasGroups::new();
++        groups.extend(7, [1, 2]);
++        groups.extend(9, [3, 4]);
++        groups.extend(7, [5, 6]);
++
++        assert_eq!(groups.len(), 6);
++        let items: Vec<_> = groups.iter().collect();
++        assert_eq!(items, [(7, 0, &[1, 2, 5, 6][..]), (9, 4, &[3, 4][..])]);
++    }
++
++    #[test]
++    fn atlas_groups_skip_empty_after_clear() {
++        let mut groups = AtlasGroups::new();
++        groups.extend(7, [1]);
++        groups.clear();
++        assert_eq!(groups.len(), 0);
++        assert_eq!(groups.iter().count(), 0);
++
++        groups.extend(9, [2]);
++        let items: Vec<_> = groups.iter().collect();
++        assert_eq!(items, [(9, 0, &[2][..])]);
++    }
++}
+-- 
+2.56.1
+
