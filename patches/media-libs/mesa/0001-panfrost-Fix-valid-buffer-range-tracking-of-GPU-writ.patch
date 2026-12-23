@@ -1,0 +1,63 @@
+From 40e0cb6653320bc39d02e4677ed916d00851c229 Mon Sep 17 00:00:00 2001
+From: mojyack <mojyack@gmail.com>
+Date: Wed, 23 Dec 2026 15:48:17 +0900
+Subject: [PATCH 1/2] panfrost: Fix valid buffer range tracking of GPU writes
+
+util_range_add() takes the start and the end of the range, but the SSBO and
+transform feedback paths passed a size as the end. With a non-zero offset,
+the tail of the range written by the GPU, or all of it, was not tracked.
+Global buffers were not tracked at all.
+
+A CPU write overlapping such an untracked range is wrongly upgraded to
+PIPE_MAP_UNSYNCHRONIZED and races with the GPU.
+---
+ src/gallium/drivers/panfrost/pan_cmdstream.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index bcb3abe..2b61da1 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1193,7 +1193,7 @@ panfrost_upload_ssbo_sysval(struct panfrost_batch *batch,
+    panfrost_batch_write_rsrc(batch, rsrc, st);
+ 
+    util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                  sb.buffer_size);
++                  sb.buffer_offset + sb.buffer_size);
+ 
+    /* Upload address and size as sysval */
+    uniform->du[0] = bo->ptr.gpu + sb.buffer_offset;
+@@ -1360,7 +1360,7 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
+          unsigned offset = panfrost_xfb_offset(stride, target);
+ 
+          util_range_add(&rsrc->base, &rsrc->valid_buffer_range, offset,
+-                        target->buffer_size - offset);
++                        target->buffer_offset + target->buffer_size);
+ 
+          panfrost_batch_write_rsrc(batch, rsrc, MESA_SHADER_VERTEX);
+ 
+@@ -1482,7 +1482,7 @@ panfrost_emit_ssbos(struct panfrost_batch *batch, mesa_shader_stage st)
+       panfrost_batch_write_rsrc(batch, rsrc, st);
+ 
+       util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                     sb.buffer_size);
++                     sb.buffer_offset + sb.buffer_size);
+       pan_pack(&bufs[ssbo_id], BUFFER, cfg) {
+          cfg.size = sb.buffer_size;
+          cfg.address = bo->ptr.gpu + sb.buffer_offset;
+@@ -3692,6 +3692,12 @@ panfrost_launch_grid_on_batch(struct pipe_context *pipe,
+ 
+       struct panfrost_resource *buffer = pan_resource(*res);
+       panfrost_batch_write_rsrc(batch, buffer, MESA_SHADER_COMPUTE);
++
++      /* Kernels access global buffers through raw pointers, so assume that
++       * everything is written.
++       */
++      util_range_add(&buffer->base, &buffer->valid_buffer_range, 0,
++                     buffer->base.width0);
+    }
+ 
+    if (info->indirect && !PAN_GPU_SUPPORTS_DISPATCH_INDIRECT) {
+-- 
+2.56.1
+

@@ -1,0 +1,73 @@
+From ca364b7e744b9c12bb3d22e0398e5f2339bd8c08 Mon Sep 17 00:00:00 2001
+From: mojyack <mojyack@gmail.com>
+Date: Wed, 23 Dec 2026 15:48:17 +0900
+Subject: [PATCH 2/2] panfrost: Only copy live data when shadowing a buffer
+
+Writing to a buffer read by a pending batch allocates a new BO and copies the
+whole old BO to it. Limit the copy to the valid range of the buffer, minus the
+range discarded by the caller.
+---
+ src/gallium/drivers/panfrost/pan_resource.c | 40 ++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 30b59e2..e58da8c 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1559,6 +1559,39 @@ panfrost_can_discard(struct pipe_resource *resource, const struct pipe_box *box,
+            !(rsrc->bo->flags & PAN_BO_SHARED));
+ }
+ 
++/* Copy the contents of a buffer to the BO that is about to replace its current
++ * one. CPU mappings are usually write-combined, which makes reading the old BO
++ * very slow, so skip everything that doesn't have to be preserved: bytes that
++ * were never written, and bytes that the caller promised to overwrite.
++ */
++static void
++panfrost_copy_shadowed_buffer(struct panfrost_resource *rsrc,
++                              struct panfrost_bo *newbo, unsigned usage,
++                              const struct pipe_box *box)
++{
++   const uint8_t *src = rsrc->bo->ptr.cpu;
++   uint8_t *dst = newbo->ptr.cpu;
++   unsigned start = rsrc->valid_buffer_range.start;
++   unsigned end = MIN2(rsrc->valid_buffer_range.end, rsrc->base.width0);
++
++   /* Without DISCARD_RANGE, everything has to be preserved */
++   unsigned discard_start = end, discard_end = end;
++
++   if (usage & PIPE_MAP_DISCARD_RANGE) {
++      discard_start = box->x;
++      discard_end = box->x + box->width;
++   }
++
++   unsigned head_end = MIN2(end, discard_start);
++   unsigned tail_start = MAX2(start, discard_end);
++
++   if (start < head_end)
++      memcpy(dst + start, src + start, head_end - start);
++
++   if (tail_start < end)
++      memcpy(dst + tail_start, src + tail_start, end - tail_start);
++}
++
+ static void *
+ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+                  unsigned level,
+@@ -1712,7 +1745,12 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+ 
+          if (newbo) {
+             if (copy_resource) {
+-               memcpy(newbo->ptr.cpu, rsrc->bo->ptr.cpu, panfrost_bo_size(bo));
++               if (resource->target == PIPE_BUFFER) {
++                  panfrost_copy_shadowed_buffer(rsrc, newbo, usage, box);
++               } else {
++                  memcpy(newbo->ptr.cpu, rsrc->bo->ptr.cpu,
++                         panfrost_bo_size(bo));
++               }
+             }
+ 
+             /* Swap the pointers, dropping a reference to
+-- 
+2.56.1
+
